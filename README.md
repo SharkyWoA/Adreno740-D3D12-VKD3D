@@ -1,5 +1,8 @@
 # Adreno740-D3D12-VKD3D
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Clean-room WDDM Direct3D 12 User-Mode Display Driver bridge (`adreno740_d3d12umd.dll` ARM64X hybrid + `adreno740_d3d12umd_x86.dll` x86 WOW64) targeting `vkd3d-proton` and Mesa 27.0 Turnip Vulkan 1.4 on Qualcomm Adreno 740 (SM8550) for Windows 11 ARM64.
 
 ## Architecture & Current Implementation
