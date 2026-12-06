@@ -468,6 +468,15 @@ A740Vkd3dResource  *A740Vkd3dResCreatePlaced(A740Vkd3dDevice *dev, A740Vkd3dHeap
                                              const A740D12ClearValue *clearVal);
 A740Vkd3dResource  *A740Vkd3dResCreateReserved(A740Vkd3dDevice *dev, const A740D12ResourceDesc *resDesc,
                                                const A740D12ClearValue *clearVal);
+/* Sentinel value in A740D12ResourceDesc::layout requesting VK_IMAGE_TILING_OPTIMAL
+ * (UBWC 4.0 + Macrotiling) from A740Vkd3dResCreateLinearExternal without changing
+ * its C symbol signature. */
+#define A740_D12_EXT_LAYOUT_OPTIMAL 0xA7400001u
+
+A740Vkd3dResource  *A740Vkd3dResCreateExternal(A740Vkd3dDevice *dev, const A740D12ResourceDesc *resDesc,
+                                               uint32_t importGemName, int useOptimalTiling,
+                                               uint32_t *outGemName, uint32_t *outRowPitch,
+                                               uint64_t *outTotalSize, uint32_t *outBoOffset);
 A740Vkd3dResource  *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const A740D12ResourceDesc *resDesc,
                                                      uint32_t importGemName, uint32_t *outGemName,
                                                      uint32_t *outRowPitch, uint64_t *outTotalSize,

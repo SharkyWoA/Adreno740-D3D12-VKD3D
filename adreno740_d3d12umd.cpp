@@ -47,6 +47,9 @@ typedef LONG NTSTATUS;
 #ifndef TOPAZGPU_ALLOC_F_D3D12
 #define TOPAZGPU_ALLOC_F_D3D12 0x2
 #endif
+#ifndef A740_D11_ALLOC_TAG_OPTIMAL
+#define A740_D11_ALLOC_TAG_OPTIMAL 0xA740D111u
+#endif
 
 /* ============================================================================
  * Logging & Constants
@@ -182,7 +185,6 @@ struct A740D12Device {
     UINT                                           interfaceVer;
     D3DKMT_HANDLE                                  pagingQueue;
     D3DKMT_HANDLE                                  pagingSyncObj;
-    uint32_t                                       msmQueueId;
     HANDLE                                         hWddmContext;
     uint64_t                                       nextCpuVaAlloc;
     A740Vkd3dDevice                               *vk;
@@ -235,6 +237,7 @@ struct A740D12Resource {
     bool                      kmtOwned;
     bool                      kmtAssocWithRes;
     bool                      isDirectLinear;
+    bool                      isOptimalExternal;
     uint32_t                  gemName;
     uint32_t                  boOffset;
     D3D12DDI_RESOURCE_TYPE    type;
@@ -961,10 +964,13 @@ static HRESULT A740CreateLinearExternalRes(A740D12Device *dev, A740D12Resource *
         !A740IsLinearExternalFormat((DXGI_FORMAT)rd->format))
         return E_INVALIDARG;
 
+    bool useOptimal = !isPrimary;
+    A740D12ResourceDesc extRd = *rd;
+    extRd.layout = useOptimal ? A740_D12_EXT_LAYOUT_OPTIMAL : 0u;
     uint32_t gemName = 0u, extPitch = 0u, boOff = 0u;
     uint64_t extSize = 0ULL;
     A740Vkd3dResource *vkRes = A740Vkd3dResCreateLinearExternal(
-        dev->vk, rd, 0u, &gemName, &extPitch, &extSize, &boOff);
+        dev->vk, &extRd, 0u, &gemName, &extPitch, &extSize, &boOff);
     if (!vkRes || gemName == 0u || extPitch == 0u || extSize == 0ULL || extSize > 0x20000000ULL) {
         if (vkRes) A740Vkd3dResDestroy(vkRes);
         return E_OUTOFMEMORY;
@@ -983,7 +989,7 @@ static HRESULT A740CreateLinearExternalRes(A740D12Device *dev, A740D12Resource *
     ta.size        = (unsigned)extSize;
     ta.vidpn       = 0u;
     ta.flags       = TOPAZGPU_ALLOC_F_D3D12 | (isPrimary ? TOPAZGPU_ALLOC_F_PRIMARY : 0u);
-    ta.reserved[0] = A740PipeFormat((DXGI_FORMAT)rd->format);
+    ta.reserved[0] = useOptimal ? A740_D11_ALLOC_TAG_OPTIMAL : A740PipeFormat((DXGI_FORMAT)rd->format);
     ta.reserved[1] = rd->format;
     ta.reserved[2] = 0u; /* reserved for D3D11 NV12 UV GEM handle */
     ta.reserved[3] = rd->d3d12Flags;
@@ -1000,15 +1006,16 @@ static HRESULT A740CreateLinearExternalRes(A740D12Device *dev, A740D12Resource *
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    res->vkRes           = vkRes;
-    res->kmtAlloc        = kmtAlloc;
-    res->kmtOwned        = true;
-    res->kmtAssocWithRes = assocWithRes;
-    res->isDirectLinear  = true;
-    res->gemName         = gemName;
-    res->boOffset        = boOff;
-    res->rowPitch        = extPitch;
-    res->totalBytes      = extSize;
+    res->vkRes             = vkRes;
+    res->kmtAlloc          = kmtAlloc;
+    res->kmtOwned          = true;
+    res->kmtAssocWithRes   = assocWithRes;
+    res->isDirectLinear    = !useOptimal;
+    res->isOptimalExternal = useOptimal;
+    res->gemName           = gemName;
+    res->boOffset          = boOff;
+    res->rowPitch          = extPitch;
+    res->totalBytes        = extSize;
     return S_OK;
 }
 
@@ -1958,10 +1965,10 @@ static VOID APIENTRY D12ClPresent_0028(
         : 0U;
     bool usedShadow = false;
 
-    /* Non-primary blt Present (e.g. 9On12 blt backbuffers): lazily allocate a direct
-     * linear KMT shadow surface, record CopyResource on hCl, set AddedGpuWork = TRUE,
-     * and mark synchronousPresent so ECL retires before dxgkrnl Present. */
-    if (src && srcAlloc == 0U) {
+    /* Non-primary blt Present (e.g. 9On12 blt backbuffers or UBWC optimal shared textures):
+     * lazily allocate a direct linear KMT shadow surface, record CopyResource on hCl,
+     * set AddedGpuWork = TRUE, and mark synchronousPresent so ECL retires before dxgkrnl Present. */
+    if (src && (srcAlloc == 0U || src->isOptimalExternal)) {
         if (pPres->phSurfacesToPresent[0].SubResourceIndex != 0 ||
             pPres->hDstResource.pDrvPrivate != NULL ||
             src->type != D3D12DDI_RT_TEXTURE2D ||
@@ -4755,13 +4762,15 @@ static HRESULT APIENTRY D12OpenHeapAndResource(
         : (0x01u | 0x20u); /* D3D11 interop default: ALLOW_RENDER_TARGET | ALLOW_SIMULTANEOUS_ACCESS */
     rd.initialState = (uint32_t)pOpen->InitialResourceState;
 
+    bool isOptimal = (priv->reserved[0] == A740_D11_ALLOC_TAG_OPTIMAL);
+    rd.layout = isOptimal ? A740_D12_EXT_LAYOUT_OPTIMAL : 0u;
     uint32_t outGem = 0u, outPitch = 0u, outOff = 0u;
     uint64_t outSize = 0ULL;
     A740Vkd3dResource *vkRes = A740Vkd3dResCreateLinearExternal(
         dev->vk, &rd, priv->bo, &outGem, &outPitch, &outSize, &outOff);
     if (!vkRes) {
-        D12Log("D12 OpenHeapAndResource IMPORT FAIL: gem=%u %ux%u fmt=%u\n",
-               priv->bo, priv->width, priv->height, (unsigned)dxgiFmt);
+        D12Log("D12 OpenHeapAndResource IMPORT FAIL: gem=%u %ux%u fmt=%u opt=%d\n",
+               priv->bo, priv->width, priv->height, (unsigned)dxgiFmt, isOptimal ? 1 : 0);
         return E_OUTOFMEMORY;
     }
 
@@ -4774,31 +4783,32 @@ static HRESULT APIENTRY D12OpenHeapAndResource(
         hp->bo.ownsWddmAlloc = false;
         hp->committedRes     = res;
     }
-    res->dev             = dev;
-    res->heap            = hp;
-    res->vkRes           = vkRes;
-    res->hRTResource     = hRTRes;
-    res->kmtAlloc        = hAlloc;
-    res->kmtOwned        = false; /* runtime owns opened KMT allocation */
-    res->kmtAssocWithRes = false;
-    res->isDirectLinear  = true;
-    res->gemName         = priv->bo;
-    res->boOffset        = outOff;
-    res->type            = D3D12DDI_RT_TEXTURE2D;
-    res->origLayout      = D3D12DDI_TL_ROW_MAJOR;
-    res->width           = priv->width;
-    res->height          = priv->height;
-    res->depthOrArray    = 1u;
-    res->mipLevels       = 1u;
-    res->sampleCount     = 1u;
-    res->format          = dxgiFmt;
-    res->rowPitch        = outPitch ? outPitch : priv->pitch;
-    res->totalBytes      = outSize ? outSize : (UINT64)priv->size;
-    res->state           = pOpen->InitialResourceState;
+    res->dev               = dev;
+    res->heap              = hp;
+    res->vkRes             = vkRes;
+    res->hRTResource       = hRTRes;
+    res->kmtAlloc          = hAlloc;
+    res->kmtOwned          = false; /* runtime owns opened KMT allocation */
+    res->kmtAssocWithRes   = false;
+    res->isDirectLinear    = !isOptimal;
+    res->isOptimalExternal = isOptimal;
+    res->gemName           = priv->bo;
+    res->boOffset          = outOff;
+    res->type              = D3D12DDI_RT_TEXTURE2D;
+    res->origLayout        = isOptimal ? D3D12DDI_TL_UNKNOWN : D3D12DDI_TL_ROW_MAJOR;
+    res->width             = priv->width;
+    res->height            = priv->height;
+    res->depthOrArray      = 1u;
+    res->mipLevels         = 1u;
+    res->sampleCount       = 1u;
+    res->format            = dxgiFmt;
+    res->rowPitch          = outPitch ? outPitch : priv->pitch;
+    res->totalBytes        = outSize ? outSize : (UINT64)priv->size;
+    res->state             = pOpen->InitialResourceState;
 
-    D12Log("D12 OpenHeapAndResource OK: gem=%u alloc=0x%x %ux%u fmt=%u pitch=%u d12fl=0x%x\n",
+    D12Log("D12 OpenHeapAndResource OK: gem=%u alloc=0x%x %ux%u fmt=%u pitch=%u opt=%d d12fl=0x%x\n",
            priv->bo, (unsigned)hAlloc, priv->width, priv->height,
-           (unsigned)dxgiFmt, outPitch ? outPitch : priv->pitch, rd.d3d12Flags);
+           (unsigned)dxgiFmt, outPitch ? outPitch : priv->pitch, isOptimal ? 1 : 0, rd.d3d12Flags);
     return S_OK;
 }
 
@@ -5162,13 +5172,13 @@ static HRESULT APIENTRY D12DxgiBlt1(DXGI_DDI_ARG_BLT1 *) { return S_OK; }
 static HRESULT APIENTRY D12DxgiOffer(DXGI_DDI_ARG_OFFERRESOURCES *) { return S_OK; }
 static HRESULT APIENTRY D12DxgiReclaim(DXGI_DDI_ARG_RECLAIMRESOURCES *) { return S_OK; }
 static HRESULT APIENTRY D12DxgiGetMpoCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *p) {
-    if (p) { memset(&p->MultiplaneOverlayCaps, 0, sizeof(p->MultiplaneOverlayCaps)); p->MultiplaneOverlayCaps.MaxPlanes = 4; }
+    if (p) { memset(&p->MultiplaneOverlayCaps, 0, sizeof(p->MultiplaneOverlayCaps)); p->MultiplaneOverlayCaps.MaxPlanes = 1; }
     return S_OK;
 }
 static HRESULT APIENTRY D12DxgiGetMpoGroupCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *p) {
     if (p) {
         memset(&p->MultiplaneOverlayGroupCaps, 0, sizeof(p->MultiplaneOverlayGroupCaps));
-        p->MultiplaneOverlayGroupCaps.NumPlanes        = 4;
+        p->MultiplaneOverlayGroupCaps.NumPlanes        = 1;
         p->MultiplaneOverlayGroupCaps.MaxStretchFactor = 8.0f;
         p->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 0.25f;
     }
@@ -5242,15 +5252,9 @@ static HRESULT APIENTRY D12CreateDevice(D3D12DDI_HADAPTER hAdapter, const D3D12D
         }
     }
 
-    struct drm_msm_submitqueue sq;
-    memset(&sq, 0, sizeof(sq));
-    sq.prio = 1;
-    int rc = A740EscapeDev(dev, DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_NEW, &sq, sizeof(sq));
-    if (rc == 0) dev->msmQueueId = sq.id;
-
-    D12Log("D12 CreateDevice(vkd3d-proton): ready vk=%p fl=0x%x sm=0x%x msmQ=%u pq=0x%x\n",
+    D12Log("D12 CreateDevice(vkd3d-proton): ready vk=%p fl=0x%x sm=0x%x pq=0x%x\n",
            (void *)dev->vk, dev->caps.maxFeatureLevel, dev->caps.highestShaderModel,
-           dev->msmQueueId, (unsigned)dev->pagingQueue);
+           (unsigned)dev->pagingQueue);
     return S_OK;
 }
 
@@ -5270,11 +5274,6 @@ static VOID APIENTRY D12DestroyDevice(D3D12DDI_HDEVICE hDevice) {
         dev->ktCallbacks.pfnDestroyPagingQueueCb(dev->hRTDevice.handle, &dpq);
         dev->pagingQueue   = 0;
         dev->pagingSyncObj = 0;
-    }
-    if (dev->msmQueueId != 0) {
-        uint32_t qid = dev->msmQueueId;
-        (void)A740EscapeDev(dev, DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_CLOSE, &qid, sizeof(qid));
-        dev->msmQueueId = 0;
     }
     DeleteCriticalSection(&dev->lock);
     D12Log("D12 DestroyDevice(vkd3d-proton): done\n");
@@ -5306,7 +5305,9 @@ static HRESULT APIENTRY D12GetSupportedVersions(D3D12DDI_HADAPTER, UINT32 *puEnt
 static D3D12DDI_3DPIPELINELEVEL A740PipelineLevel(const A740D12Adapter *a) {
     if (a && a->featureLevelOverride != 0)
         return (D3D12DDI_3DPIPELINELEVEL)a->featureLevelOverride;
-    return D3D12DDI_3DPIPELINELEVEL_12_1;
+    /* Honest FL 12_0 on Adreno 740 (Turnip does not expose VK_EXT_fragment_shader_interlock
+     * required for ROVs at FL 12_1). Overridable via ADRENO740_D12_FL_OVERRIDE=12_1. */
+    return D3D12DDI_3DPIPELINELEVEL_12_0;
 }
 
 static DWORD A740ReadFlOverrideEnv(void) {
@@ -5319,6 +5320,28 @@ static DWORD A740ReadFlOverrideEnv(void) {
     if (strcmp(buf, "12_1") == 0 || strcmp(buf, "12.1") == 0) return (DWORD)D3D12DDI_3DPIPELINELEVEL_12_1;
     return 0;
 }
+
+template <typename T>
+static auto A740SetGpuUploadHeapCap(T *o, int) -> decltype((void)o->L1MemoryFullyCpuAccessible) {
+    o->L1MemoryFullyCpuAccessible = TRUE;
+}
+template <typename T>
+static auto A740SetGpuUploadHeapCap(T *o, long) -> decltype((void)o->GPUUploadHeapSupported) {
+    o->GPUUploadHeapSupported = TRUE;
+}
+static inline void A740SetGpuUploadHeapCap(...) {}
+
+template <typename T>
+static auto A740SetDynamicDepthBiasCap(T *o, int) -> decltype((void)o->DynamicDepthBiasSupported) {
+    o->DynamicDepthBiasSupported = TRUE;
+}
+static inline void A740SetDynamicDepthBiasCap(...) {}
+
+template <typename T>
+static auto A740SetIndepStencilCap(T *o, int) -> decltype((void)o->IndependentFrontAndBackStencilRefMaskSupported) {
+    o->IndependentFrontAndBackStencilRefMaskSupported = TRUE;
+}
+static inline void A740SetIndepStencilCap(...) {}
 
 static HRESULT D12CapsAnswer(const D3D12DDIARG_GETCAPS *pCaps, const void *src, size_t srcSz) {
     size_t n = (pCaps->DataSize < srcSz) ? pCaps->DataSize : srcSz;
@@ -5392,7 +5415,9 @@ static HRESULT APIENTRY D12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG
         sc.MinPrecision                  = D3D12DDI_SHADER_MIN_PRECISION_16_BIT;
         sc.ShaderSpecifiedStencilRef     = TRUE; /* Turnip EXT_shader_stencil_export = true */
         sc.TypedUAVLoadAdditionalFormats = TRUE; /* Turnip shaderStorageImageReadWithoutFormat = true */
-        sc.ROVs                          = TRUE; /* Required by Windows d3d12core.dll for FL 12_1 */
+        /* Turnip on Adreno 740 does NOT expose VK_EXT_fragment_shader_interlock; report FALSE
+         * honestly at FL 12_0 (and only TRUE if user explicitly overrides FL to 12_1). */
+        sc.ROVs                          = (A740PipelineLevel(a) >= D3D12DDI_3DPIPELINELEVEL_12_1) ? TRUE : FALSE;
         sc.WaveOps                       = TRUE;
         sc.WaveLaneCountMin              = 64;
         sc.WaveLaneCountMax              = 128;
@@ -5410,6 +5435,7 @@ static HRESULT APIENTRY D12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG
             D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054,
             D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062,
             D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071,
+            D3D12DDI_SHADER_MODEL_6_6_RELEASE_0082,
         };
         if (pCaps->DataSize < sizeof(D3D12DDI_D3D12_SHADER_MODELS_DATA_0011)) { hr = E_INVALIDARG; break; }
         const D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *sm = (const D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *)pCaps->pData;
@@ -5473,23 +5499,69 @@ static HRESULT APIENTRY D12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG
         hr = D12CapsAnswer(pCaps, &hs, sizeof(hs));
         break;
     }
+    case D3D12DDICAPS_TYPE_EXECUTECOMMANDLISTS_PARALLELISM: {
+        /* vkd3d-proton records Vulkan command buffers independently per D3D12 command list. */
+        BOOL yes = TRUE;
+        hr = D12CapsAnswer(pCaps, &yes, sizeof(yes));
+        break;
+    }
     case D3D12DDICAPS_TYPE_0033_ADAPTER_COMPUTE_ONLY:
-    case D3D12DDICAPS_TYPE_EXECUTECOMMANDLISTS_PARALLELISM:
     case D3D12DDICAPS_TYPE_0073_SUPPORT_BATCHED_MARKERS: {
         BOOL no = FALSE;
         hr = D12CapsAnswer(pCaps, &no, sizeof(no));
+        break;
+    }
+    case D3D12DDICAPS_TYPE_OPTIONS_0090: {
+        D3D12DDI_OPTIONS_DATA_0090 o90;
+        memset(&o90, 0, sizeof(o90));
+        o90.RelaxedFormatCastingSupported = FALSE; /* D12CreateHeapAndResource_0088 rejects castable format lists */
+        hr = D12CapsAnswer(pCaps, &o90, sizeof(o90));
+        break;
+    }
+    case D3D12DDICAPS_TYPE_OPTIONS_0091: {
+        D3D12DDI_OPTIONS_DATA_0091 o91;
+        memset(&o91, 0, sizeof(o91));
+        o91.UnrestrictedBufferTextureCopyPitchSupported = TRUE;
+        o91.UnrestrictedVertexElementAlignmentSupported = TRUE;
+        o91.InvertedViewportHeightFlipsYSupported       = TRUE;
+        o91.InvertedViewportDepthFlipsZSupported        = TRUE;
+        hr = D12CapsAnswer(pCaps, &o91, sizeof(o91));
+        break;
+    }
+    case D3D12DDICAPS_TYPE_OPTIONS_0093: {
+        D3D12DDI_OPTIONS_DATA_0093 o93;
+        memset(&o93, 0, sizeof(o93));
+        A740SetIndepStencilCap(&o93, 0);
+        hr = D12CapsAnswer(pCaps, &o93, sizeof(o93));
+        break;
+    }
+    case D3D12DDICAPS_TYPE_OPTIONS_0098: {
+        /* Adreno 740 is UMA (all GPU memory is CPU-accessible) -> enable GPU Upload Heaps
+         * and dynamic depth bias (Turnip VK_EXT_extended_dynamic_state / dynamic depth bias). */
+        D3D12DDI_OPTIONS_DATA_0098 o98;
+        memset(&o98, 0, sizeof(o98));
+        A740SetGpuUploadHeapCap(&o98, 0);
+        A740SetDynamicDepthBiasCap(&o98, 0);
+        hr = D12CapsAnswer(pCaps, &o98, sizeof(o98));
+        break;
+    }
+    case D3D12DDICAPS_TYPE_OPTIONS_0101: {
+        D3D12DDI_OPTIONS_DATA_0101 o101;
+        memset(&o101, 0, sizeof(o101));
+        hr = D12CapsAnswer(pCaps, &o101, sizeof(o101));
+        break;
+    }
+    case D3D12DDICAPS_TYPE_OPTIONS_0109: {
+        D3D12DDI_OPTIONS_DATA_0109 o109;
+        memset(&o109, 0, sizeof(o109));
+        o109.RecreateAtTier = D3D12DDI_RECREATE_AT_TIER_NOT_SUPPORTED;
+        hr = D12CapsAnswer(pCaps, &o109, sizeof(o109));
         break;
     }
     case D3D12DDICAPS_TYPE_0030_PROTECTED_RESOURCE_SESSION_SUPPORT:
     case D3D12DDICAPS_TYPE_0074_PROTECTED_RESOURCE_SESSION_TYPE_COUNT:
     case D3D12DDICAPS_TYPE_SAMPLER_FEEDBACK_0073:
     case D3D12DDICAPS_TYPE_0103_WAVE_MMA:
-    case D3D12DDICAPS_TYPE_OPTIONS_0090:
-    case D3D12DDICAPS_TYPE_OPTIONS_0091:
-    case D3D12DDICAPS_TYPE_OPTIONS_0093:
-    case D3D12DDICAPS_TYPE_OPTIONS_0098:
-    case D3D12DDICAPS_TYPE_OPTIONS_0101:
-    case D3D12DDICAPS_TYPE_OPTIONS_0109:
     case D3D12DDICAPS_TYPE_SHADER_MODEL_6_8_OPTIONS_0110: {
         static const UINT zero[8] = {0};
         hr = D12CapsAnswer(pCaps, zero, sizeof(zero));

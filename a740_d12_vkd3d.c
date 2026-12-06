@@ -41,6 +41,19 @@ struct A740Vkd3dQueue {
     int                 hasPendingExternalWait;
 };
 
+typedef struct A740Vkd3dRetiredRes {
+    struct A740Vkd3dRetiredRes *next;
+    ID3D12Resource *res;
+    VkImage         extImage;
+    VkDeviceMemory  extMem;
+    VkBuffer        scanoutBuf;
+    VkDeviceMemory  scanoutMem;
+    void           *scanoutCpu;
+    uint32_t        fenceCount;
+    ID3D12Fence    *fences[A740_MAX_TRACKED_QUEUES];
+    uint64_t        fenceVals[A740_MAX_TRACKED_QUEUES];
+} A740Vkd3dRetiredRes;
+
 struct A740Vkd3dDevice {
     HMODULE            vkMod;
     ID3D12Device      *d3d;
@@ -98,10 +111,17 @@ struct A740Vkd3dDevice {
     int                presentReady;
     ID3D12CommandQueue *fallbackPresentQueue;
 
-    /* Tracked queues for DeviceWaitIdle */
+    /* Tracked queues for DeviceWaitIdle & deferred fence-tracked resource retirement */
     CRITICAL_SECTION   queueLock;
     A740Vkd3dQueue    *queues[A740_MAX_TRACKED_QUEUES];
     uint32_t           queueCount;
+
+    /* Deferred retirement list for external/scanout VkImage/VkBuffer/VkDeviceMemory */
+    CRITICAL_SECTION     retireLock;
+    A740Vkd3dRetiredRes *retiredHead;
+    A740Vkd3dRetiredRes *retiredTail;
+    uint32_t             retiredCount;
+
     int                isUma;
 };
 
@@ -562,6 +582,7 @@ A740Vkd3dDevice *A740Vkd3dDeviceCreate(void)
 
     InitializeCriticalSection(&dev->presentLock);
     InitializeCriticalSection(&dev->queueLock);
+    InitializeCriticalSection(&dev->retireLock);
 
     InitOnceExecuteOnce(&g_VkIcdOnce, InitPinnedVkIcdOnce, NULL, NULL);
     dev->vkMod = g_VkIcdMod;
@@ -658,6 +679,98 @@ A740Vkd3dDevice *A740Vkd3dDeviceCreate(void)
     return dev;
 }
 
+static void A740Vkd3dDestroyRetiredItem(A740Vkd3dDevice *dev, A740Vkd3dRetiredRes *item)
+{
+    uint32_t i;
+    if (!item)
+        return;
+
+    if (item->res)
+        ID3D12Resource_Release(item->res);
+
+    if (dev && dev->vkDev)
+    {
+        if (item->scanoutCpu && item->scanoutMem != VK_NULL_HANDLE && dev->vkUnmapMemory)
+            dev->vkUnmapMemory(dev->vkDev, item->scanoutMem);
+        if (item->scanoutBuf != VK_NULL_HANDLE && dev->vkDestroyBuffer)
+            dev->vkDestroyBuffer(dev->vkDev, item->scanoutBuf, NULL);
+        if (item->scanoutMem != VK_NULL_HANDLE && dev->vkFreeMemory)
+            dev->vkFreeMemory(dev->vkDev, item->scanoutMem, NULL);
+        if (item->extImage != VK_NULL_HANDLE && dev->vkDestroyImage)
+            dev->vkDestroyImage(dev->vkDev, item->extImage, NULL);
+        if (item->extMem != VK_NULL_HANDLE && dev->vkFreeMemory)
+            dev->vkFreeMemory(dev->vkDev, item->extMem, NULL);
+    }
+
+    for (i = 0; i < item->fenceCount; ++i)
+    {
+        if (item->fences[i])
+            ID3D12Fence_Release(item->fences[i]);
+    }
+    free(item);
+}
+
+static int A740Vkd3dRetiredItemReady(const A740Vkd3dRetiredRes *item)
+{
+    uint32_t i;
+    for (i = 0; i < item->fenceCount; ++i)
+    {
+        if (item->fences[i] &&
+            ID3D12Fence_GetCompletedValue(item->fences[i]) < item->fenceVals[i])
+            return 0;
+    }
+    return 1;
+}
+
+static void A740Vkd3dReapRetired(A740Vkd3dDevice *dev, int forceDrain)
+{
+    A740Vkd3dRetiredRes *readyHead = NULL;
+    A740Vkd3dRetiredRes *readyTail = NULL;
+    A740Vkd3dRetiredRes *cur, *prev, *next;
+
+    if (!dev)
+        return;
+
+    EnterCriticalSection(&dev->retireLock);
+    prev = NULL;
+    cur  = dev->retiredHead;
+    while (cur)
+    {
+        next = cur->next;
+        if (forceDrain || A740Vkd3dRetiredItemReady(cur))
+        {
+            if (prev)
+                prev->next = next;
+            else
+                dev->retiredHead = next;
+            if (cur == dev->retiredTail)
+                dev->retiredTail = prev;
+            if (dev->retiredCount > 0u)
+                dev->retiredCount--;
+
+            cur->next = NULL;
+            if (readyTail)
+                readyTail->next = cur;
+            else
+                readyHead = cur;
+            readyTail = cur;
+        }
+        else
+        {
+            prev = cur;
+        }
+        cur = next;
+    }
+    LeaveCriticalSection(&dev->retireLock);
+
+    while (readyHead)
+    {
+        next = readyHead->next;
+        A740Vkd3dDestroyRetiredItem(dev, readyHead);
+        readyHead = next;
+    }
+}
+
 void A740Vkd3dDeviceDestroy(A740Vkd3dDevice *dev)
 {
     if (!dev)
@@ -665,6 +778,8 @@ void A740Vkd3dDeviceDestroy(A740Vkd3dDevice *dev)
 
     if (dev->vkDev && dev->vkDeviceWaitIdle)
         dev->vkDeviceWaitIdle(dev->vkDev);
+
+    A740Vkd3dReapRetired(dev, 1);
 
     if (dev->presentReady && dev->vkDev)
     {
@@ -695,6 +810,7 @@ void A740Vkd3dDeviceDestroy(A740Vkd3dDevice *dev)
     /* Never FreeLibrary(dev->vkMod): g_VkIcdMod is pinned process-wide. */
     dev->vkMod = NULL;
 
+    DeleteCriticalSection(&dev->retireLock);
     DeleteCriticalSection(&dev->queueLock);
     DeleteCriticalSection(&dev->presentLock);
     free(dev);
@@ -952,6 +1068,9 @@ void A740Vkd3dQueueExecute(A740Vkd3dQueue *q, uint32_t count, A740Vkd3dCmdList *
 
     if (arr != stackBuf)
         free(arr);
+
+    if (q->dev && q->dev->retiredCount > 0u)
+        A740Vkd3dReapRetired(q->dev, 0);
 }
 
 int A740Vkd3dQueueSignalAsync(A740Vkd3dQueue *q, A740Vkd3dFence *f, uint64_t val)
@@ -1556,10 +1675,36 @@ static void ClassifyLinearExternalFormat(DXGI_FORMAT fmt, int *outMutable, int *
     if (outSrgb)    *outSrgb    = isSrgb;
 }
 
-A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const A740D12ResourceDesc *resDesc,
-                                                    uint32_t importGemName, uint32_t *outGemName,
-                                                    uint32_t *outRowPitch, uint64_t *outTotalSize,
-                                                    uint32_t *outBoOffset)
+static uint32_t A740ExternalFormatBpp(DXGI_FORMAT fmt)
+{
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+        return 8u;
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R8G8_UNORM:
+        return 2u;
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_A8_UNORM:
+        return 1u;
+    default:
+        return 4u;
+    }
+}
+
+A740Vkd3dResource *A740Vkd3dResCreateExternal(A740Vkd3dDevice *dev, const A740D12ResourceDesc *resDesc,
+                                              uint32_t importGemName, int useOptimalTiling,
+                                              uint32_t *outGemName, uint32_t *outRowPitch,
+                                              uint64_t *outTotalSize, uint32_t *outBoOffset)
 {
     D3D12_RESOURCE_DESC rd;
     VkFormat vkFmt;
@@ -1591,7 +1736,8 @@ A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const 
         !dev->vkCreateImage || !dev->vkDestroyImage ||
         !dev->vkGetImageMemoryRequirements || !dev->vkAllocateMemory ||
         !dev->vkFreeMemory || !dev->vkBindImageMemory ||
-        !dev->vkGetImageSubresourceLayout || !dev->vkGetPhysicalDeviceMemoryProperties)
+        (!useOptimalTiling && !dev->vkGetImageSubresourceLayout) ||
+        !dev->vkGetPhysicalDeviceMemoryProperties)
         return NULL;
 
     if (importGemName == 0u && !dev->vkGetMemoryWin32HandleKHR)
@@ -1613,7 +1759,7 @@ A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const 
     vkFmt = vkd3d_get_vk_format(rd.Format);
     if (vkFmt == VK_FORMAT_UNDEFINED)
     {
-        A740Vkd3dLogResFail("CreateLinearExternal(fmt)", E_INVALIDARG, NULL, &rd, resDesc->initialState);
+        A740Vkd3dLogResFail("CreateExternal(fmt)", E_INVALIDARG, NULL, &rd, resDesc->initialState);
         return NULL;
     }
 
@@ -1636,7 +1782,7 @@ A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const 
     ici.mipLevels     = 1u;
     ici.arrayLayers   = 1u;
     ici.samples       = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling        = VK_IMAGE_TILING_LINEAR;
+    ici.tiling        = useOptimalTiling ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
     ici.usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -1649,7 +1795,7 @@ A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const 
     vr = dev->vkCreateImage(dev->vkDev, &ici, NULL, &vkImg);
     if (vr != VK_SUCCESS || vkImg == VK_NULL_HANDLE)
     {
-        A740Vkd3dLogResFail("CreateLinearExternal(vkCreateImage)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
+        A740Vkd3dLogResFail("CreateExternal(vkCreateImage)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
         return NULL;
     }
 
@@ -1693,14 +1839,14 @@ A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const 
     vr = dev->vkAllocateMemory(dev->vkDev, &mai, NULL, &vkMem);
     if (vr != VK_SUCCESS || vkMem == VK_NULL_HANDLE)
     {
-        A740Vkd3dLogResFail("CreateLinearExternal(vkAllocateMemory)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
+        A740Vkd3dLogResFail("CreateExternal(vkAllocateMemory)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
         goto fail;
     }
 
     vr = dev->vkBindImageMemory(dev->vkDev, vkImg, vkMem, 0);
     if (vr != VK_SUCCESS)
     {
-        A740Vkd3dLogResFail("CreateLinearExternal(vkBindImageMemory)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
+        A740Vkd3dLogResFail("CreateExternal(vkBindImageMemory)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
         goto fail;
     }
 
@@ -1717,18 +1863,26 @@ A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const 
         vr = dev->vkGetMemoryWin32HandleKHR(dev->vkDev, &mgh, &h);
         if (vr != VK_SUCCESS || !h)
         {
-            A740Vkd3dLogResFail("CreateLinearExternal(vkGetMemoryWin32HandleKHR)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
+            A740Vkd3dLogResFail("CreateExternal(vkGetMemoryWin32HandleKHR)", (HRESULT)vr, NULL, &rd, resDesc->initialState);
             goto fail;
         }
         gemName = (uint32_t)(uintptr_t)h;
     }
 
-    memset(&subRes, 0, sizeof(subRes));
-    subRes.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    subRes.mipLevel   = 0u;
-    subRes.arrayLayer = 0u;
     memset(&subLayout, 0, sizeof(subLayout));
-    dev->vkGetImageSubresourceLayout(dev->vkDev, vkImg, &subRes, &subLayout);
+    if (useOptimalTiling)
+    {
+        subLayout.offset   = 0;
+        subLayout.rowPitch = (VkDeviceSize)rd.Width * (VkDeviceSize)A740ExternalFormatBpp(rd.Format);
+    }
+    else
+    {
+        memset(&subRes, 0, sizeof(subRes));
+        subRes.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        subRes.mipLevel   = 0u;
+        subRes.arrayLayer = 0u;
+        dev->vkGetImageSubresourceLayout(dev->vkDev, vkImg, &subRes, &subLayout);
+    }
 
     r = (A740Vkd3dResource *)calloc(1, sizeof(*r));
     if (!r)
@@ -1741,7 +1895,7 @@ A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const 
                                                    (D3D12_RESOURCE_STATES)resDesc->initialState, &r->res);
     if (FAILED(hr) || !r->res)
     {
-        A740Vkd3dLogResFail("CreateLinearExternal(borrowed)", hr, NULL, &rd, resDesc->initialState);
+        A740Vkd3dLogResFail("CreateExternal(borrowed)", hr, NULL, &rd, resDesc->initialState);
         free(r);
         r = NULL;
         goto fail;
@@ -1761,45 +1915,105 @@ fail:
     return NULL;
 }
 
+A740Vkd3dResource *A740Vkd3dResCreateLinearExternal(A740Vkd3dDevice *dev, const A740D12ResourceDesc *resDesc,
+                                                    uint32_t importGemName, uint32_t *outGemName,
+                                                    uint32_t *outRowPitch, uint64_t *outTotalSize,
+                                                    uint32_t *outBoOffset)
+{
+    int useOptimal = (resDesc && resDesc->layout == A740_D12_EXT_LAYOUT_OPTIMAL) ? 1 : 0;
+    return A740Vkd3dResCreateExternal(dev, resDesc, importGemName, useOptimal,
+                                      outGemName, outRowPitch, outTotalSize, outBoOffset);
+}
+
 void A740Vkd3dResDestroy(A740Vkd3dResource *res)
 {
     A740Vkd3dDevice *dev;
-    int hasExt;
+    int hasExt, hasScanout;
 
     if (!res)
         return;
-    dev    = res->dev;
-    hasExt = (res->extImage != VK_NULL_HANDLE || res->extMem != VK_NULL_HANDLE);
+    dev        = res->dev;
+    hasExt     = (res->extImage != VK_NULL_HANDLE || res->extMem != VK_NULL_HANDLE);
+    hasScanout = (res->scanoutBuf != VK_NULL_HANDLE || res->scanoutMem != VK_NULL_HANDLE);
 
-    if (res->scanoutBuf != VK_NULL_HANDLE || res->scanoutMem != VK_NULL_HANDLE)
+    if ((hasExt || hasScanout) && dev && dev->vkDev)
     {
-        if (dev && dev->vkDev)
+        A740Vkd3dRetiredRes *item;
+        uint32_t i;
+
+        /* Lazily reclaim any previously retired resources whose GPU fences completed. */
+        A740Vkd3dReapRetired(dev, 0);
+
+        item = (A740Vkd3dRetiredRes *)calloc(1, sizeof(*item));
+        if (item)
         {
-            if (dev->vkDeviceWaitIdle)
-                dev->vkDeviceWaitIdle(dev->vkDev);
-            if (res->scanoutCpu && res->scanoutMem != VK_NULL_HANDLE && dev->vkUnmapMemory)
-                dev->vkUnmapMemory(dev->vkDev, res->scanoutMem);
-            if (res->scanoutBuf != VK_NULL_HANDLE && dev->vkDestroyBuffer)
-                dev->vkDestroyBuffer(dev->vkDev, res->scanoutBuf, NULL);
-            if (res->scanoutMem != VK_NULL_HANDLE && dev->vkFreeMemory)
-                dev->vkFreeMemory(dev->vkDev, res->scanoutMem, NULL);
+            item->res        = res->res;
+            item->extImage   = res->extImage;
+            item->extMem     = res->extMem;
+            item->scanoutBuf = res->scanoutBuf;
+            item->scanoutMem = res->scanoutMem;
+            item->scanoutCpu = res->scanoutCpu;
+
+            /* Snapshot a non-blocking fence point on every active queue so destruction
+             * never stalls the CPU with vkDeviceWaitIdle. */
+            EnterCriticalSection(&dev->queueLock);
+            for (i = 0; i < dev->queueCount && item->fenceCount < A740_MAX_TRACKED_QUEUES; ++i)
+            {
+                A740Vkd3dQueue *q = dev->queues[i];
+                if (q && q->q && q->internalFence)
+                {
+                    uint64_t nextVal = ++q->internalVal;
+                    if (SUCCEEDED(ID3D12CommandQueue_Signal(q->q, q->internalFence, nextVal)))
+                    {
+                        ID3D12Fence_AddRef(q->internalFence);
+                        item->fences[item->fenceCount]    = q->internalFence;
+                        item->fenceVals[item->fenceCount] = nextVal;
+                        item->fenceCount++;
+                    }
+                }
+            }
+            LeaveCriticalSection(&dev->queueLock);
+
+            if (item->fenceCount == 0u || A740Vkd3dRetiredItemReady(item))
+            {
+                A740Vkd3dDestroyRetiredItem(dev, item);
+            }
+            else
+            {
+                EnterCriticalSection(&dev->retireLock);
+                if (dev->retiredTail)
+                    dev->retiredTail->next = item;
+                else
+                    dev->retiredHead = item;
+                dev->retiredTail = item;
+                dev->retiredCount++;
+                LeaveCriticalSection(&dev->retireLock);
+            }
+
+            free(res);
+            return;
         }
-    }
 
-    if (hasExt && dev)
+        /* OOM fallback: synchronous drain */
         A740Vkd3dDeviceWaitIdle(dev);
-
-    if (res->res)
-        ID3D12Resource_Release(res->res);
-
-    if (hasExt && dev && dev->vkDev)
-    {
+        if (res->res)
+            ID3D12Resource_Release(res->res);
+        if (res->scanoutCpu && res->scanoutMem != VK_NULL_HANDLE && dev->vkUnmapMemory)
+            dev->vkUnmapMemory(dev->vkDev, res->scanoutMem);
+        if (res->scanoutBuf != VK_NULL_HANDLE && dev->vkDestroyBuffer)
+            dev->vkDestroyBuffer(dev->vkDev, res->scanoutBuf, NULL);
+        if (res->scanoutMem != VK_NULL_HANDLE && dev->vkFreeMemory)
+            dev->vkFreeMemory(dev->vkDev, res->scanoutMem, NULL);
         if (res->extImage != VK_NULL_HANDLE && dev->vkDestroyImage)
             dev->vkDestroyImage(dev->vkDev, res->extImage, NULL);
         if (res->extMem != VK_NULL_HANDLE && dev->vkFreeMemory)
             dev->vkFreeMemory(dev->vkDev, res->extMem, NULL);
+        free(res);
+        return;
     }
 
+    if (res->res)
+        ID3D12Resource_Release(res->res);
     free(res);
 }
 
