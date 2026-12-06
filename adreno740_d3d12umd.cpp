@@ -5305,9 +5305,9 @@ static HRESULT APIENTRY D12GetSupportedVersions(D3D12DDI_HADAPTER, UINT32 *puEnt
 static D3D12DDI_3DPIPELINELEVEL A740PipelineLevel(const A740D12Adapter *a) {
     if (a && a->featureLevelOverride != 0)
         return (D3D12DDI_3DPIPELINELEVEL)a->featureLevelOverride;
-    /* Honest FL 12_0 on Adreno 740 (Turnip does not expose VK_EXT_fragment_shader_interlock
-     * required for ROVs at FL 12_1). Overridable via ADRENO740_D12_FL_OVERRIDE=12_1. */
-    return D3D12DDI_3DPIPELINELEVEL_12_0;
+    /* Match vkd3d-proton FL 12_1 default (required by GravityMark 1.89, UE5, and
+     * modern DX12 titles). Overridable via ADRENO740_D12_FL_OVERRIDE=12_0. */
+    return D3D12DDI_3DPIPELINELEVEL_12_1;
 }
 
 static DWORD A740ReadFlOverrideEnv(void) {
