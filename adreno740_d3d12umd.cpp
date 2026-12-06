@@ -4795,7 +4795,7 @@ static HRESULT APIENTRY D12OpenHeapAndResource(
     res->gemName           = priv->bo;
     res->boOffset          = outOff;
     res->type              = D3D12DDI_RT_TEXTURE2D;
-    res->origLayout        = isOptimal ? D3D12DDI_TL_UNKNOWN : D3D12DDI_TL_ROW_MAJOR;
+    res->origLayout        = isOptimal ? D3D12DDI_TL_UNDEFINED : D3D12DDI_TL_ROW_MAJOR;
     res->width             = priv->width;
     res->height            = priv->height;
     res->depthOrArray      = 1u;
