@@ -1416,6 +1416,27 @@ void A740Vkd3dDeviceWaitIdle(A740Vkd3dDevice *dev)
  * ============================================================================ */
 
 static volatile LONG g_ResFailLogCount = 0;
+static volatile LONG g_Vkd3dLogInit = 0; /* 0=pending, 1=disabled, 2=enabled */
+static char g_Vkd3dLogPath[260] = "";
+
+static int A740Vkd3dLogEnabled(void)
+{
+    LONG st = InterlockedCompareExchange(&g_Vkd3dLogInit, 0, 0);
+    if (st != 0) return st == 2;
+    char env[260] = "";
+    DWORD n = GetEnvironmentVariableA("ADRENO_D3D12_LOG_FILE", env, (DWORD)sizeof(env));
+    if (n > 0 && n < sizeof(env) && !(env[0] == '0' && env[1] == '\0')) {
+        if (env[0] == '1' && env[1] == '\0') {
+            snprintf(g_Vkd3dLogPath, sizeof(g_Vkd3dLogPath), "C:\\Users\\Public\\adreno740_d3d12.log");
+        } else {
+            snprintf(g_Vkd3dLogPath, sizeof(g_Vkd3dLogPath), "%s", env);
+        }
+        InterlockedExchange(&g_Vkd3dLogInit, 2);
+        return 1;
+    }
+    InterlockedExchange(&g_Vkd3dLogInit, 1);
+    return 0;
+}
 
 static void A740Vkd3dLogResFail(const char *op, HRESULT hr,
                                 const D3D12_HEAP_PROPERTIES *props,
@@ -1423,9 +1444,11 @@ static void A740Vkd3dLogResFail(const char *op, HRESULT hr,
                                 uint32_t initialState)
 {
     FILE *f;
+    if (!A740Vkd3dLogEnabled())
+        return;
     if (InterlockedIncrement(&g_ResFailLogCount) > 64)
         return;
-    f = fopen("C:\\Users\\Public\\adreno740_d3d12.log", "a");
+    f = fopen(g_Vkd3dLogPath, "a");
     if (!f)
         return;
     fprintf(f, "[p%lu] A740Vkd3d %s FAIL hr=0x%08lx hp=(%u/%u/%u) rd=(dim=%u %llux%ux%u mips=%u fmt=%u lay=%u fl=0x%x) st=0x%x\n",
