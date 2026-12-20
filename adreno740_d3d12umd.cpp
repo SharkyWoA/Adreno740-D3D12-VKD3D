@@ -975,6 +975,7 @@ static bool A740IsUbwcPrimaryFormat(DXGI_FORMAT fmt) {
         case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
             return true;
         default:
             return false;
