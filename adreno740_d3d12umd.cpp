@@ -47,6 +47,15 @@ typedef LONG NTSTATUS;
 #ifndef TOPAZGPU_ALLOC_F_D3D12
 #define TOPAZGPU_ALLOC_F_D3D12 0x2
 #endif
+#ifndef TOPAZGPU_ALLOC_F_UBWC
+#define TOPAZGPU_ALLOC_F_UBWC 0x10
+#endif
+#ifndef TOPAZGPU_NR_SCANOUT_HINT
+#define TOPAZGPU_NR_SCANOUT_HINT 0x1004u
+#endif
+#ifndef TOPAZGPU_NR_DPU_UBWC_INFO
+#define TOPAZGPU_NR_DPU_UBWC_INFO 0x1009u
+#endif
 #ifndef A740_D11_ALLOC_TAG_OPTIMAL
 #define A740_D11_ALLOC_TAG_OPTIMAL 0xA740D111u
 #endif
@@ -954,6 +963,68 @@ static bool A740IsShareableTexture(const D3D12DDIARG_CREATEHEAP_0001 *pHeapArgs,
     return A740IsLinearExternalFormat((DXGI_FORMAT)rd->format);
 }
 
+static void A740SendScanoutHint(A740D12Device *dev, uint32_t enable) {
+    (void)A740EscapeDev(dev, TOPAZGPU_NR_SCANOUT_HINT, &enable, (uint32_t)sizeof(enable));
+}
+
+static bool A740IsUbwcPrimaryFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool A740QueryDpuUbwcReady(A740D12Device *dev) {
+    const char *env = getenv("ADRENO_DPU_UBWC");
+    if (env != NULL && env[0] == '0' && env[1] == '\0')
+        return false;
+    struct topazgpu_dpu_ubwc_info info;
+    memset(&info, 0, sizeof(info));
+    if (A740EscapeDev(dev, TOPAZGPU_NR_DPU_UBWC_INFO, &info, (uint32_t)sizeof(info)) != 0)
+        return false;
+    return info.ready != 0u && info.scanout_eligible != 0u && info.ubwc_locked_out == 0u;
+}
+
+static bool A740QueryBoUbwcMeta(A740D12Device *dev, uint32_t gemHandle,
+                                uint32_t *outPixOff, uint32_t *outPixPitch,
+                                uint32_t *outFlagPitch, uint32_t *outTotalBytes) {
+    if (!dev || gemHandle == 0u) return false;
+    struct {
+        uint64_t modifier;
+        uint32_t magic, version, width, height;
+        uint32_t pixel_offset, pixel_pitch, flag_pitch, total_bytes;
+        uint32_t flags, reserved;
+    } meta;
+    memset(&meta, 0, sizeof(meta));
+    struct drm_msm_gem_info gi;
+    memset(&gi, 0, sizeof(gi));
+    gi.handle = gemHandle;
+    gi.info   = MSM_INFO_GET_METADATA;
+    gi.value  = (uint64_t)(uintptr_t)&meta;
+    gi.len    = (uint32_t)sizeof(meta);
+    if (A740EscapeDev(dev, DRM_COMMAND_BASE + DRM_MSM_GEM_INFO, &gi, (uint32_t)sizeof(gi)) != 0)
+        return false;
+    if (gi.len < sizeof(meta))
+        return false;
+    if (meta.modifier != 0x0500000000000001ULL ||
+        meta.magic != 0x34574255u || meta.version != 1u ||
+        (meta.flags & 0x1u) == 0u ||
+        meta.pixel_pitch == 0u || meta.flag_pitch == 0u || meta.total_bytes == 0u)
+        return false;
+    if (outPixOff)     *outPixOff     = meta.pixel_offset;
+    if (outPixPitch)   *outPixPitch   = meta.pixel_pitch;
+    if (outFlagPitch)  *outFlagPitch  = meta.flag_pitch;
+    if (outTotalBytes) *outTotalBytes = meta.total_bytes;
+    return true;
+}
+
 static HRESULT A740CreateLinearExternalRes(A740D12Device *dev, A740D12Resource *res, HANDLE hRTRes,
                                            const A740D12ResourceDesc *rd, bool isPrimary)
 {
@@ -964,13 +1035,43 @@ static HRESULT A740CreateLinearExternalRes(A740D12Device *dev, A740D12Resource *
         !A740IsLinearExternalFormat((DXGI_FORMAT)rd->format))
         return E_INVALIDARG;
 
-    bool useOptimal = !isPrimary;
+    bool tryUbwcPrimary = isPrimary &&
+                          rd->width >= 16ULL &&
+                          rd->mipLevels <= 1u &&
+                          ((rd->d3d12Flags & 0x04u /* ALLOW_UNORDERED_ACCESS */) == 0u) &&
+                          A740IsUbwcPrimaryFormat((DXGI_FORMAT)rd->format) &&
+                          A740QueryDpuUbwcReady(dev);
+    bool useOptimal = !isPrimary || tryUbwcPrimary;
+    bool ubwcActive = false;
     A740D12ResourceDesc extRd = *rd;
     extRd.layout = useOptimal ? A740_D12_EXT_LAYOUT_OPTIMAL : 0u;
     uint32_t gemName = 0u, extPitch = 0u, boOff = 0u;
     uint64_t extSize = 0ULL;
+    if (isPrimary) A740SendScanoutHint(dev, 1u);
     A740Vkd3dResource *vkRes = A740Vkd3dResCreateLinearExternal(
         dev->vk, &extRd, 0u, &gemName, &extPitch, &extSize, &boOff);
+    if (isPrimary) A740SendScanoutHint(dev, 0u);
+    if (vkRes && tryUbwcPrimary && gemName != 0u) {
+        uint32_t pixOff = 0u, pixPitch = 0u, flagPitch = 0u, totalBytes = 0u;
+        if (A740QueryBoUbwcMeta(dev, gemName, &pixOff, &pixPitch, &flagPitch, &totalBytes) &&
+            totalBytes <= extSize) {
+            ubwcActive = true;
+            extPitch = pixPitch;
+        } else {
+            /* Turnip declined UBWC (e.g. TU_DEBUG=noubwc or mutable swap):
+             * fall back seamlessly to WC linear scanout primary! */
+            A740Vkd3dResDestroy(vkRes);
+            vkRes = NULL;
+            gemName = 0u; extPitch = 0u; boOff = 0u; extSize = 0ULL;
+            useOptimal = false;
+            tryUbwcPrimary = false;
+            extRd.layout = 0u;
+            A740SendScanoutHint(dev, 1u);
+            vkRes = A740Vkd3dResCreateLinearExternal(
+                dev->vk, &extRd, 0u, &gemName, &extPitch, &extSize, &boOff);
+            A740SendScanoutHint(dev, 0u);
+        }
+    }
     if (!vkRes || gemName == 0u || extPitch == 0u || extSize == 0ULL || extSize > 0x20000000ULL) {
         if (vkRes) A740Vkd3dResDestroy(vkRes);
         return E_OUTOFMEMORY;
@@ -988,7 +1089,8 @@ static HRESULT A740CreateLinearExternalRes(A740D12Device *dev, A740D12Resource *
     ta.bo_offset   = boOff;
     ta.size        = (unsigned)extSize;
     ta.vidpn       = 0u;
-    ta.flags       = TOPAZGPU_ALLOC_F_D3D12 | (isPrimary ? TOPAZGPU_ALLOC_F_PRIMARY : 0u);
+    ta.flags       = TOPAZGPU_ALLOC_F_D3D12 | (isPrimary ? TOPAZGPU_ALLOC_F_PRIMARY : 0u) |
+                     (ubwcActive ? TOPAZGPU_ALLOC_F_UBWC : 0u);
     ta.reserved[0] = useOptimal ? A740_D11_ALLOC_TAG_OPTIMAL : A740PipeFormat((DXGI_FORMAT)rd->format);
     ta.reserved[1] = rd->format;
     ta.reserved[2] = 0u; /* reserved for D3D11 NV12 UV GEM handle */
